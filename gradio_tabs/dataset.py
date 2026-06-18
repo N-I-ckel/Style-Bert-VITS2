@@ -48,6 +48,9 @@ def do_transcribe(
     batch_size,
     num_beams,
     hf_repo_id,
+    v22_num_speakers,
+    v22_add_punctuation,
+    v22_chunk_length_s,
 ):
     if model_name == "":
         return "Error: モデル名を入力してください。"
@@ -77,6 +80,12 @@ def do_transcribe(
         cmd.extend(["--batch_size", str(batch_size)])
         if hf_repo_id != "openai/whisper":
             cmd.extend(["--hf_repo_id", hf_repo_id])
+        # kotoba-whisper-v2.2 を選んだ時だけ v2.2 専用フラグを渡す
+        if hf_repo_id == "kotoba-tech/kotoba-whisper-v2.2":
+            cmd.extend(["--v22_num_speakers", str(int(v22_num_speakers))])
+            cmd.extend(["--v22_chunk_length_s", str(int(v22_chunk_length_s))])
+            if not v22_add_punctuation:
+                cmd.append("--v22_no_punctuation")
     success, message = run_script_with_log(cmd, ignore_warning=True)
     if not success:
         return f"Error: {message}. エラーメッセージが空の場合、何も問題がない可能性があるので、書き起こしファイルをチェックして問題なければ無視してください。"
@@ -183,11 +192,37 @@ def create_dataset_app() -> gr.Blocks:
                         "openai/whisper-large-v3-turbo",
                         "openai/whisper-large-v3",
                         "openai/whisper-large-v2",
+                        "kotoba-tech/kotoba-whisper-v2.2",
                         "kotoba-tech/kotoba-whisper-v2.1",
                         "litagin/anime-whisper",
                     ],
                     label="HuggingFaceのWhisper repo_id",
                     value="openai/whisper-large-v3-turbo",
+                    visible=False,
+                )
+                # ---- kotoba-whisper-v2.2 専用オプション (上で v2.2 を選んだ時のみ反映) ----
+                v22_num_speakers = gr.Slider(
+                    minimum=1,
+                    maximum=5,
+                    value=1,
+                    step=1,
+                    label="v2.2 話者数 (num_speakers)",
+                    info="SBV2データセットは通常1。対話音声なら2-5。kotoba-whisper-v2.2選択時のみ反映",
+                    visible=False,
+                )
+                v22_add_punctuation = gr.Checkbox(
+                    label="v2.2 句読点を付与する (punctuation)",
+                    value=True,
+                    info="kotoba-whisper-v2.2選択時のみ反映",
+                    visible=False,
+                )
+                v22_chunk_length_s = gr.Slider(
+                    minimum=5,
+                    maximum=30,
+                    value=15,
+                    step=1,
+                    label="v2.2 チャンク長(秒) (chunk_length_s)",
+                    info="長いwavなら大きく。kotoba-whisper-v2.2選択時のみ反映",
                     visible=False,
                 )
                 compute_type = gr.Dropdown(
@@ -254,6 +289,9 @@ def create_dataset_app() -> gr.Blocks:
                 batch_size,
                 num_beams,
                 hf_repo_id,
+                v22_num_speakers,
+                v22_add_punctuation,
+                v22_chunk_length_s,
             ],
             outputs=[result2],
         )
@@ -263,9 +301,20 @@ def create_dataset_app() -> gr.Blocks:
                 gr.update(visible=x),
                 gr.update(visible=x),
                 gr.update(visible=not x),
+                gr.update(visible=x),
+                gr.update(visible=x),
+                gr.update(visible=x),
             ),
             inputs=[use_hf_whisper],
-            outputs=[whisper_model, hf_repo_id, batch_size, compute_type],
+            outputs=[
+                whisper_model,
+                hf_repo_id,
+                batch_size,
+                compute_type,
+                v22_num_speakers,
+                v22_add_punctuation,
+                v22_chunk_length_s,
+            ],
         )
 
     return app

@@ -44,6 +44,13 @@ class StrListDataset(Dataset[str]):
         return self.original_list[i]
 
 
+def _is_kotoba_whisper_v22(model_id: str) -> bool:
+    """kotoba-whisper-v2.2 系モデルは独自カスタム pipeline (diarization+punctuation)
+    を持つため別経路で処理する必要がある。"""
+    mid = model_id.lower()
+    return "kotoba-whisper-v2.2" in mid or "kotoba_whisper_v2.2" in mid
+
+
 # HFのWhisperはファイルリストを与えるとバッチ処理ができて速い
 def transcribe_files_with_hf_whisper(
     audio_files: list[Path],
@@ -56,9 +63,120 @@ def transcribe_files_with_hf_whisper(
     no_repeat_ngram_size: int = 10,
     device: str = "cuda",
     pbar: Optional[tqdm] = None,
+    # ---- v2.2 専用追加パラメータ (model_id から自動検知時のみ作用) ----
+    v22_chunk_length_s: int = 15,
+    v22_add_punctuation: bool = True,
+    v22_num_speakers: int = 1,
+    v22_return_unique_speakers: bool = False,
 ) -> list[str]:
     import torch
-    from transformers import WhisperProcessor, pipeline
+    from transformers import pipeline
+
+    # ----------------------------------------------------------------
+    # kotoba-whisper-v2.2 path
+    # ----------------------------------------------------------------
+    # v2.2 は HF transformers の標準 Whisper pipeline ではなく、リポジトリ同梱の
+    # custom pipeline (diarizers + punctuators 連結) を `trust_remote_code=True`
+    # で読み込む。引数の渡し方が標準 Whisper と異なる:
+    #   - chunk_length_s は pipeline() 構築時のみ
+    #   - add_punctuation / num_speakers / return_unique_speakers は pipe(audio, **kw)
+    #   - generate_kwargs / WhisperProcessor は不要
+    #   - dataset イテレータ呼びはサポート外なので per-file ループに切り替え
+    # 出力は dict で text キーに全話者連結済みテキストが入るので esd.list 互換。
+    # ----------------------------------------------------------------
+    if _is_kotoba_whisper_v22(model_id):
+        logger.info(
+            f"Detected kotoba-whisper-v2.2 family ({model_id}); using custom pipeline path."
+        )
+        model_kwargs: dict[str, Any] = {}
+        if torch.cuda.is_available():
+            # sdpa attn は v2.2 公式 README 推奨 (FlashAttention2 が無くても高速)
+            model_kwargs["attn_implementation"] = "sdpa"
+
+        pipe = pipeline(
+            model=model_id,
+            chunk_length_s=v22_chunk_length_s,
+            batch_size=batch_size,
+            torch_dtype=torch.float16 if device == "cuda" else torch.float32,
+            device=device,
+            trust_remote_code=True,
+            model_kwargs=model_kwargs,
+        )
+        logger.info(
+            f"Loaded v2.2 pipeline (chunk={v22_chunk_length_s}s, "
+            f"add_punctuation={v22_add_punctuation}, num_speakers={v22_num_speakers})"
+        )
+
+        call_kwargs: dict[str, Any] = {
+            "add_punctuation": v22_add_punctuation,
+            "num_speakers": v22_num_speakers,
+            "return_unique_speakers": v22_return_unique_speakers,
+        }
+
+        results: list[str] = []
+        for file in audio_files:
+            try:
+                result = pipe(str(file), **call_kwargs)
+            except Exception as e:
+                logger.error(f"v2.2 pipe failed on {file.name}: {type(e).__name__}: {e}")
+                # フォールバックで空テキストを出すと esd.list の行数が変わって
+                # 下流 (preprocess_text) が壊れるので、wav 件数を維持しつつ空に。
+                result = {"text": ""}
+
+            # --- v2.2 text extraction -------------------------------------
+            # kotoba-whisper-v2.2 の custom pipeline は単一話者でも plain "text"
+            # キーを返さない。出力は {"chunks", "speaker_ids", "chunks/SPEAKER_xx",
+            # "text/SPEAKER_xx"} 形式なので、話者別テキストを連結して取り出す。
+            if isinstance(result, dict):
+                # 1) 将来 plain "text" が来たら最優先
+                text = (result.get("text") or "").strip()
+                # 2) 無ければ text/SPEAKER_* を話者順に連結 (単一話者なら text/SPEAKER_00 のみ)
+                if not text:
+                    speaker_texts = [
+                        (k, v)
+                        for k, v in result.items()
+                        if k.startswith("text/") and isinstance(v, str)
+                    ]
+                    if speaker_texts:
+                        speaker_texts.sort(key=lambda kv: kv[0])
+                        text = " ".join(
+                            v.strip() for _, v in speaker_texts if v.strip()
+                        )
+                # 3) それも無ければ chunks の text を連結 (最終フォールバック)
+                if not text and isinstance(result.get("chunks"), list):
+                    text = "".join(
+                        c.get("text", "")
+                        for c in result["chunks"]
+                        if isinstance(c, dict)
+                    )
+                if not text:
+                    logger.warning(
+                        f"v2.2 produced empty transcript for {file.name}"
+                    )
+            else:
+                text = str(result)
+
+            # v2.2 は initial_prompt を受け取らないので、prompt prefix 削除処理は不要。
+            text = text.strip()
+            # esd.list の パイプ区切り破壊防止
+            text = text.replace("|", "｜")
+
+            with open(output_file, "a", encoding="utf-8") as f:
+                wav_rel_path = file.relative_to(input_dir)
+                f.write(f"{wav_rel_path}|{model_name}|{language_id}|{text}\n")
+            results.append(text)
+            if pbar is not None:
+                pbar.update(1)
+
+        if pbar is not None:
+            pbar.close()
+        return results
+
+    # ----------------------------------------------------------------
+    # 標準 HF Whisper / kotoba-whisper-v2.0 / litagin-anime-whisper path
+    # (オリジナル実装のまま、変更なし)
+    # ----------------------------------------------------------------
+    from transformers import WhisperProcessor
 
     processor: WhisperProcessor = WhisperProcessor.from_pretrained(model_id)
     generate_kwargs: dict[str, Any] = {
@@ -96,10 +214,6 @@ def transcribe_files_with_hf_whisper(
         # cf. https://github.com/huggingface/transformers/issues/27594
         if text.startswith(f" {initial_prompt}"):
             text = text[len(f" {initial_prompt}") :]
-        # with open(output_file, "w", encoding="utf-8") as f:
-        #     for wav_file, text in zip(wav_files, results):
-        #         wav_rel_path = wav_file.relative_to(input_dir)
-        #         f.write(f"{wav_rel_path}|{model_name}|{language_id}|{text}\n")
         with open(output_file, "a", encoding="utf-8") as f:
             wav_rel_path = file.relative_to(input_dir)
             f.write(f"{wav_rel_path}|{model_name}|{language_id}|{text}\n")
@@ -132,6 +246,23 @@ if __name__ == "__main__":
     parser.add_argument("--batch_size", type=int, default=16)
     parser.add_argument("--num_beams", type=int, default=1)
     parser.add_argument("--no_repeat_ngram_size", type=int, default=10)
+    # ---- kotoba-whisper-v2.2 専用オプション (model_id から自動検知時のみ作用) ----
+    parser.add_argument(
+        "--v22_chunk_length_s", type=int, default=15,
+        help="kotoba-whisper-v2.2: chunk length in seconds (default 15; longer wav may need larger)",
+    )
+    parser.add_argument(
+        "--v22_no_punctuation", action="store_true",
+        help="kotoba-whisper-v2.2: disable punctuator postprocess",
+    )
+    parser.add_argument(
+        "--v22_num_speakers", type=int, default=1,
+        help="kotoba-whisper-v2.2: speaker count hint (SBV2 dataset usage=1, dialogue=2-5)",
+    )
+    parser.add_argument(
+        "--v22_return_unique_speakers", action="store_true",
+        help="kotoba-whisper-v2.2: filter out duplicate speakers",
+    )
     args = parser.parse_args()
 
     path_config = get_path_config()
@@ -214,6 +345,10 @@ if __name__ == "__main__":
             device=device,
             pbar=pbar,
             output_file=output_file,
+            v22_chunk_length_s=args.v22_chunk_length_s,
+            v22_add_punctuation=not args.v22_no_punctuation,
+            v22_num_speakers=args.v22_num_speakers,
+            v22_return_unique_speakers=args.v22_return_unique_speakers,
         )
         # with open(output_file, "w", encoding="utf-8") as f:
         #     for wav_file, text in zip(wav_files, results):
